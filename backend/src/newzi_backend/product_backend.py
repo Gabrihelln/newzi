@@ -18,6 +18,8 @@ from .paths import BACKEND_DATA, PROJECT_ROOT
 TOPICS = {code: TOPIC_LABELS[code] for code in SUPPORTED_TOPIC_IDS}
 STATUSES = {"PENDING", "GENERATING", "READY", "PARTIAL", "FAILED"}
 ALLOWED_ENVIRONMENTS = {"development", "staging", "production"}
+TOPIC_COUNTS_SECONDS = 600
+TOPIC_COUNTS_SLOW_SECONDS = 0.5
 log = logging.getLogger("news_engine.product")
 
 
@@ -110,7 +112,7 @@ class ProductRepository:
         self.path = Path(path or self.config.db_path)
         if self.dialect == database.SQLITE: self.path.parent.mkdir(parents=True, exist_ok=True)
         # One connection per thread: concurrent requests must never interleave transactions.
-        self._local = threading.local(); self._synced_taxonomy = None
+        self._local = threading.local(); self._synced_taxonomy = None; self._topic_counts = None
         migrate(self.db); self.sync_taxonomy()
 
     @property
@@ -225,7 +227,15 @@ class ProductRepository:
     def list_topics(self):
         self._sync_taxonomy_if_changed()
         active={row["code"] for row in self.db.execute("SELECT code FROM topics WHERE active=1")}
-        counts={row["taxonomy_id"]:row["count"] for row in self.db.execute("SELECT taxonomy_id,COUNT(DISTINCT content_id) AS count FROM content_taxonomy GROUP BY taxonomy_id")}
+        # Counting every tagged article takes seconds on a large index, and the Home asks on every open. When counting
+        # was that slow, keep the counts for TOPIC_COUNTS_SECONDS (they only label how much each topic has); a small
+        # index is counted fresh every time.
+        cached=self._topic_counts
+        if cached and time.monotonic()-cached[0]<TOPIC_COUNTS_SECONDS: counts=cached[1]
+        else:
+            started=time.monotonic()
+            counts={row["taxonomy_id"]:row["count"] for row in self.db.execute("SELECT taxonomy_id,COUNT(DISTINCT content_id) AS count FROM content_taxonomy GROUP BY taxonomy_id")}
+            self._topic_counts=(time.monotonic(),counts) if time.monotonic()-started>=TOPIC_COUNTS_SLOW_SECONDS else None
         return [{**row,"content_count":counts.get(row["code"],0)} for row in topic_rows() if row["code"] in active and row["enabled"]]
 
     def latest_news(self, uid, limit=20, topic=None, query=None, discovery=False):
@@ -277,13 +287,23 @@ class ProductRepository:
         primary_topic="(SELECT topic.taxonomy_id FROM content_taxonomy topic WHERE topic.content_id=c.id ORDER BY topic.score DESC,topic.taxonomy_id LIMIT 1)"
         reader_language=prefs.get("language") or "pt-BR"
         # Any variety of the reader's language counts as a match ("pt-PT" for a "pt-BR" reader).
-        query_params=[*interest_params,reader_language.split("-")[0]+"%",*where_params,min(300,max(1,int(limit)*10))]
+        sql_limit=min(300,max(1,int(limit)*10))
+        query_params=[*interest_params,reader_language.split("-")[0]+"%",*where_params,sql_limit]
+        cutoff_at=len(interest_params)+1  # freshness_cutoff is where_params[0]
         sql=("WITH candidates AS (SELECT c.id,c.title,c.description,c.source_name,c.source_id,c.url,c.published_at,"
              "c.image_url,c.source_language,c.quality_score,COALESCE(NULLIF(c.event_id,''),c.id) AS event_key,"+interest_case+" AS interest_score,"
              "CASE WHEN c.source_language LIKE ? THEN 1 ELSE 0 END AS language_match,"+primary_topic+" AS primary_taxonomy_id ")
         sql += "FROM indexed_content c LEFT JOIN content_taxonomy t ON t.content_id=c.id WHERE "+" AND ".join(clauses)+" GROUP BY c.id), ranked AS (SELECT candidates.*,ROW_NUMBER() OVER(PARTITION BY event_key ORDER BY interest_score DESC,language_match DESC,published_at DESC,quality_score DESC,id) AS event_rank FROM candidates) SELECT * FROM ranked WHERE event_rank=1 ORDER BY published_at DESC,interest_score DESC,quality_score DESC,id LIMIT ?"
         from newzi_engine.images import canonical_image_url
-        rows=[row for row in self.db.execute(sql,query_params).fetchall() if canonical_image_url(row["image_url"])]
+        # The feed keeps only the newest sql_limit events, so scanning the whole 30-day horizon (hundreds of thousands
+        # of articles) is wasted work: look at the last days first and widen only when they hold too few events.
+        # A search ranks by relevance, so it always gets the whole horizon.
+        fetched=[]
+        for days in ((30,) if query else (2,7,30)):
+            query_params[cutoff_at]=max(freshness_cutoff,iso(datetime.now(timezone.utc)-timedelta(days=days)))
+            fetched=self.db.execute(sql,query_params).fetchall()
+            if len(fetched)>=sql_limit: break
+        rows=[row for row in fetched if canonical_image_url(row["image_url"])]
         size=max(1,min(int(limit),30))
         now=datetime.now(timezone.utc)
         base_scores={}
